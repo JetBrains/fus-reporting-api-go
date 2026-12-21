@@ -2,6 +2,7 @@ package fus
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -27,6 +28,11 @@ const (
 	configFetchTimeout   = 5 * time.Second
 )
 
+// ErrNoMatchingVersion is returned when no config entry's majorBuildVersionBorders
+// accepts the product build version. Like the JVM client, the caller must not send
+// any events in this case.
+var ErrNoMatchingVersion = errors.New("fus: no config entry accepts the product build version")
+
 type FUSConfig struct {
 	SendEndpoint     string `json:"send_endpoint"`
 	MetadataEndpoint string `json:"metadata_endpoint,omitempty"`
@@ -49,8 +55,14 @@ func (c *FUSConfig) SchemeURL(productCode string) string {
 }
 
 // LoadOrFetchConfig returns the public FUS config (send endpoint, options); salt may be empty — supply it via RecorderConfig.AnonymizationSalt.
+// It returns ErrNoMatchingVersion when no config entry accepts productVersion.
 func LoadOrFetchConfig(recorderID, productCode, productVersion, dataDir string, region RegionCode) (*FUSConfig, error) {
-	cachePath := filepath.Join(dataDir, configCacheFile)
+	return loadOrFetchConfig(filepath.Join(dataDir, configCacheFile), func() (*FUSConfig, error) {
+		return fetchConfig(recorderID, productCode, productVersion, region)
+	})
+}
+
+func loadOrFetchConfig(cachePath string, fetch func() (*FUSConfig, error)) (*FUSConfig, error) {
 	cached, cacheErr := loadCachedConfig(cachePath)
 	cacheUsable := cacheErr == nil && cached.SendEndpoint != ""
 
@@ -58,11 +70,18 @@ func LoadOrFetchConfig(recorderID, productCode, productVersion, dataDir string, 
 		return cached, nil
 	}
 
-	cfg, err := fetchConfig(recorderID, productCode, productVersion, region)
+	cfg, err := fetch()
 	if err == nil {
 		cfg.FetchedAt = time.Now().Unix()
 		writeCache(cachePath, cfg)
 		return cfg, nil
+	}
+
+	// The build is no longer accepted: the cached config must not be used now or
+	// on a later start when the fetch fails.
+	if errors.Is(err, ErrNoMatchingVersion) {
+		_ = os.Remove(cachePath)
+		return nil, err
 	}
 
 	if cacheUsable {
@@ -119,8 +138,17 @@ type remoteConfigOptions struct {
 	IDSaltRevision string `json:"id_salt_revision"`
 }
 
+// FetchTestConfig fetches the staging config and uses its first entry. It ignores
+// majorBuildVersionBorders, because a staging test has no product build.
 func FetchTestConfig(recorderID, productCode string) (*FUSConfig, error) {
-	return fetchConfig("test/"+recorderID, productCode, "", RegionAll)
+	remote, err := fetchRemoteConfig("test/"+recorderID, productCode, RegionAll)
+	if err != nil {
+		return nil, err
+	}
+	if len(remote.Versions) == 0 {
+		return nil, fmt.Errorf("fus config: response contained no versions")
+	}
+	return newFUSConfig(&remote.Versions[0]), nil
 }
 
 func configURLTemplate(region RegionCode) string {
@@ -131,6 +159,22 @@ func configURLTemplate(region RegionCode) string {
 }
 
 func fetchConfig(recorderID, productCode, productVersion string, region RegionCode) (*FUSConfig, error) {
+	remote, err := fetchRemoteConfig(recorderID, productCode, region)
+	if err != nil {
+		return nil, err
+	}
+	if len(remote.Versions) == 0 {
+		return nil, fmt.Errorf("fus config: response contained no versions")
+	}
+
+	v := findMatchingVersion(remote.Versions, productVersion)
+	if v == nil {
+		return nil, fmt.Errorf("%w: %q", ErrNoMatchingVersion, productVersion)
+	}
+	return newFUSConfig(v), nil
+}
+
+func fetchRemoteConfig(recorderID, productCode string, region RegionCode) (*remoteConfigResponse, error) {
 	url := fmt.Sprintf(configURLTemplate(region), recorderID, productCode)
 
 	client := &http.Client{Timeout: configFetchTimeout}
@@ -148,12 +192,10 @@ func fetchConfig(recorderID, productCode, productVersion string, region RegionCo
 	if err := json.NewDecoder(resp.Body).Decode(&remote); err != nil {
 		return nil, fmt.Errorf("decode fus config: %w", err)
 	}
+	return &remote, nil
+}
 
-	v := findMatchingVersion(remote.Versions, productVersion)
-	if v == nil {
-		return nil, fmt.Errorf("fus config: response contained no versions")
-	}
-
+func newFUSConfig(v *remoteConfigVersion) *FUSConfig {
 	cfg := &FUSConfig{SendEndpoint: defaultSendEndpoint}
 	if v.Endpoints.Send != "" {
 		cfg.SendEndpoint = v.Endpoints.Send
@@ -163,21 +205,13 @@ func fetchConfig(recorderID, productCode, productVersion string, region RegionCo
 	if v.Options.IDSaltRevision != "" {
 		cfg.SaltRevision, _ = strconv.Atoi(v.Options.IDSaltRevision)
 	}
-	return cfg, nil
+	return cfg
 }
 
-// findMatchingVersion selects the first version whose majorBuildVersionBorders
-// accepts the product version. Falls back to the first version if none match.
+// findMatchingVersion returns the first version whose majorBuildVersionBorders
+// accepts the product version, or nil if none does. There is no fallback: like
+// the JVM client, a build that no entry accepts must not send events.
 func findMatchingVersion(versions []remoteConfigVersion, productVersion string) *remoteConfigVersion {
-	if len(versions) == 0 {
-		return nil
-	}
-
-	build := parseMajorVersion(productVersion)
-	if !isValidMajorVersion(build) {
-		return &versions[0]
-	}
-
 	for i := range versions {
 		v := &versions[i]
 		if v.MajorBuildVersionBorders == nil {
@@ -187,8 +221,7 @@ func findMatchingVersion(versions []remoteConfigVersion, productVersion string) 
 			return v
 		}
 	}
-
-	return &versions[0]
+	return nil
 }
 
 // acceptVersion checks if the product version falls within [from, to).
@@ -215,6 +248,9 @@ func acceptVersion(borders *versionBorders, current string) bool {
 	return true
 }
 
+// parseMajorVersion splits a dotted version into numbers. Each part is read as
+// its leading digits, so "1.0.3-SNAPSHOT" is [1 0 3]. It returns nil when a part
+// does not start with a digit, which makes the version invalid.
 func parseMajorVersion(s string) []int {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -223,9 +259,13 @@ func parseMajorVersion(s string) []int {
 	parts := strings.Split(s, ".")
 	result := make([]int, len(parts))
 	for i, p := range parts {
-		n, err := strconv.Atoi(p)
+		digits := len(p) - len(strings.TrimLeft(p, "0123456789"))
+		if digits == 0 {
+			return nil
+		}
+		n, err := strconv.Atoi(p[:digits])
 		if err != nil {
-			n = 0
+			return nil
 		}
 		result[i] = n
 	}
@@ -236,7 +276,7 @@ func parseMajorVersion(s string) []int {
 }
 
 func isValidMajorVersion(v []int) bool {
-	return len(v) > 0 && v[0] > 0
+	return len(v) > 0
 }
 
 func compareMajorVersions(a, b []int) int {

@@ -1,6 +1,13 @@
 package fus
 
-import "testing"
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
 
 func TestParseMajorVersion(t *testing.T) {
 	tests := []struct {
@@ -11,7 +18,13 @@ func TestParseMajorVersion(t *testing.T) {
 		{"2024.1.3", []int{2024, 1, 3}},
 		{"2024", []int{2024, 0}},
 		{"", nil},
-		{"abc", []int{0, 0}},
+		{"0.5.0", []int{0, 5, 0}},
+		{"1.0.3-SNAPSHOT", []int{1, 0, 3}},
+		{"1.0.3-rc1", []int{1, 0, 3}},
+		{"abc", nil},
+		{"1.foo", nil},
+		{"1..3", nil},
+		{"-1.0", nil},
 	}
 	for _, tt := range tests {
 		got := parseMajorVersion(tt.input)
@@ -38,6 +51,10 @@ func TestCompareMajorVersions(t *testing.T) {
 		{"2025.1", "2024.1", 1},
 		{"2024.1.3", "2024.1", 1}, // longer is greater when prefix matches
 		{"2024.1", "2024.1.3", -1},
+		{"1.0", "1.0.0", 0},
+		{"1.0.3", "1.0.5", -1},
+		{"1.0.5", "1.1", -1},
+		{"1.1", "2.0", -1},
 	}
 	for _, tt := range tests {
 		a := parseMajorVersion(tt.a)
@@ -65,6 +82,15 @@ func TestAcceptVersion(t *testing.T) {
 		{"no to (open-ended)", "2020.1", "", "2024.1", true},
 		{"no from (open-ended)", "", "2025.1", "2024.1", true},
 		{"no from, at to", "", "2025.1", "2025.1", false},
+		{"both limits empty", "", "", "2024.1", false},
+		{"below patch from", "1.0.5", "", "1.0.3", false},
+		{"at patch from", "1.0.5", "", "1.0.5", true},
+		{"above patch from, minor", "1.0.5", "", "1.1", true},
+		{"above patch from, major", "1.0.5", "", "2.0", true},
+		{"0.x above from", "0.1", "", "0.5.0", true},
+		{"0.x below to", "", "1.0", "0.5.0", true},
+		{"build with suffix", "1.0.3", "", "1.0.3-SNAPSHOT", true},
+		{"invalid build", "1.0", "", "abc", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -105,6 +131,66 @@ func TestFindMatchingVersion(t *testing.T) {
 	}
 	if v.Endpoints.Send != "https://endpoint-2025/" {
 		t.Errorf("matched wrong version: send=%q", v.Endpoints.Send)
+	}
+
+	for _, build := range []string{"2023.1", "", "abc"} {
+		if v := findMatchingVersion(versions, build); v != nil {
+			t.Errorf("findMatchingVersion(%q) = %q, want nil", build, v.Endpoints.Send)
+		}
+	}
+}
+
+func TestFindMatchingVersionSkipsEntryWithoutBorders(t *testing.T) {
+	versions := []remoteConfigVersion{
+		{Endpoints: remoteConfigEndpoints{Send: "https://no-borders/"}},
+		{MajorBuildVersionBorders: &versionBorders{From: "1.0.5"}},
+	}
+	if v := findMatchingVersion(versions, "1.0.3"); v != nil {
+		t.Errorf("findMatchingVersion(1.0.3) = %q, want nil", v.Endpoints.Send)
+	}
+}
+
+func writeStaleCache(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), configCacheFile)
+	data, err := json.Marshal(FUSConfig{
+		SendEndpoint: "https://cached/",
+		FetchedAt:    time.Now().Add(-2 * configCacheTTL).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestLoadOrFetchConfigNoMatchingVersionDropsCache(t *testing.T) {
+	path := writeStaleCache(t)
+
+	cfg, err := loadOrFetchConfig(path, func() (*FUSConfig, error) {
+		return nil, ErrNoMatchingVersion
+	})
+	if !errors.Is(err, ErrNoMatchingVersion) {
+		t.Fatalf("loadOrFetchConfig() = %+v, %v; want ErrNoMatchingVersion", cfg, err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("cache file still exists: stat err = %v", err)
+	}
+}
+
+func TestLoadOrFetchConfigFetchErrorUsesCache(t *testing.T) {
+	path := writeStaleCache(t)
+
+	cfg, err := loadOrFetchConfig(path, func() (*FUSConfig, error) {
+		return nil, errors.New("network down")
+	})
+	if err != nil {
+		t.Fatalf("loadOrFetchConfig() error = %v, want the cached config", err)
+	}
+	if cfg.SendEndpoint != "https://cached/" {
+		t.Errorf("SendEndpoint = %q, want the cached one", cfg.SendEndpoint)
 	}
 }
 

@@ -46,7 +46,8 @@ type Logger struct {
 
 type LoggerOption func(*Logger)
 
-// WithFUSConfig overrides automatic config fetching.
+// WithFUSConfig overrides automatic config fetching. The caller's config is
+// trusted: NewLogger does not check majorBuildVersionBorders for it.
 func WithFUSConfig(cfg *FUSConfig) LoggerOption {
 	return func(l *Logger) { l.fusConfig = cfg }
 }

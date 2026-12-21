@@ -86,6 +86,9 @@ Track()  ──▶  anonymize  ──▶  validate  ──▶  escape  ──▶
 
 The SDK is fail-closed: `NewLogger` refuses to start without a valid anonymization salt
 (fetched from the config server or loaded from a local cache) and a configured validator.
+It also refuses to start, with `fus.ErrNoMatchingVersion`, when no config entry's
+`majorBuildVersionBorders` accepts `BuildVersion` (`from <= build < to`). There is no fallback
+to another entry: such a build must not send events. `LoadOrFetchConfig` returns the same error.
 
 ## Validation rules
 
